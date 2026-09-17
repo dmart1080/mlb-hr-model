@@ -148,60 +148,63 @@ python -m src.model.predict --date 2026-04-01
 
 ---
 
-## Automated deployment (Hetzner VPS)
+## Automated deployment (GitHub Actions)
 
-The project runs fully automated on a $5/mo Linux VPS — no laptop required.
+All scheduled runs happen in GitHub Actions. There is no server to maintain —
+the VPS this project used to run on has been retired.
 
-### Server setup
+| Workflow | Schedule (UTC) | ET | Runs |
+|----------|----------------|-----|------|
+| `.github/workflows/morning_picks.yml` | `17 14 * * *` | ~10:17 AM | `src.scheduler --pass morning` |
+| `.github/workflows/final_picks.yml` | `*/30 16-23,0-4 * * *` | ~12 PM – 1 AM | `src.scheduler --auto-final` |
+| `.github/workflows/nightly_recal.yml` | `23 8 * * *` | ~4:23 AM | `src.model.train --recal-only` |
 
-```bash
-# On the server
-apt update && apt upgrade -y
-apt install -y python3 python3-pip python3-venv git
+Each workflow commits its output back to the repo, which is what makes the
+whole thing work without a durable disk:
 
-git clone https://github.com/YOUR_USERNAME/mlb-hr-model.git
-cd mlb-hr-model
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
+- Prediction CSVs and `run_log.csv` land in `data/predictions/`. The run log is
+  how `--auto-final` dedupes waves across ephemeral runners, and the CSVs are
+  what the nightly isotonic recalibration reads back.
+- The recalibrated model is committed to `models/`.
 
-Copy your `.env` from your laptop:
-```bash
-# On your laptop
-scp .env root@YOUR_SERVER_IP:/root/mlb-hr-model/.env
-```
+All three share one `concurrency` group so they never race on push, and each
+push retries with `git pull --rebase` behind it.
 
-### Cron jobs (Linux)
+### One-time setup
 
-```bash
-crontab -e
-```
+1. **Merge to the default branch.** GitHub only schedules cron for workflow
+   files on the default branch. On any other branch they never fire and no
+   error is shown anywhere.
+2. **Commit a slim train table.** The runners only get what is in git, and the
+   full 2021–2026 table is far too large. Run `python scripts/export_slim_table.py`
+   locally and commit `data/processed/train_table_slim_90d.parquet`, or every
+   run dies with `No train_table_*.parquet found in data/processed.`
+   `monthly_retrain.ps1` now does this for you as step 5.
+3. **Set repository secrets** under Settings → Secrets and variables → Actions:
+   - `DISCORD_WEBHOOK_URL`
+   - `ODDS_API_KEY` *(optional — every odds path is gated behind this being
+     present, so leaving it unset just produces model-only picks)*
+4. **Confirm write permissions.** Each workflow declares `permissions: contents: write`.
+   If your org overrides this, also set Settings → Actions → General →
+   Workflow permissions to "Read and write".
 
-Add the following. Note the `ODDS_API_KEY=` line at the top — cron doesn't source `.env`, so the key must be injected inline (or use `env -i … source .env …` in each job).
+> **Daylight saving:** the cron windows are deliberately wider than the slate.
+> `src.scheduler` does its own ET-aware wave math via `now_et()`, so nothing
+> needs editing when the clocks change in November — `--auto-final` just exits
+> immediately on ticks where no wave is due.
 
-```
-# Odds API key — cron doesn't source .env, inject here
-ODDS_API_KEY=your_key_here
-
-# Nightly retrain — 4:00 AM ET (refreshes isotonic recalibration with live outcomes)
-0 8 * * * cd /root/mlb-hr-model && /root/mlb-hr-model/.venv/bin/python -m src.model.train >> /root/mlb-hr-model/cron.log 2>&1
-
-# Morning pass — 10:00 AM ET (UTC-4 in summer)
-0 14 * * * cd /root/mlb-hr-model && /root/mlb-hr-model/.venv/bin/python -m src.scheduler --pass morning >> /root/mlb-hr-model/cron.log 2>&1
-
-# Auto final — every 30 min, all day. Fires each wave 90 min before first pitch.
-# All 24 hours needed because late games (9+ PM ET) fire their pass after midnight UTC.
-*/30 * * * * cd /root/mlb-hr-model && /root/mlb-hr-model/.venv/bin/python -m src.scheduler --auto-final >> /root/mlb-hr-model/cron.log 2>&1
-```
-
-> **Note:** Server runs UTC. 10 AM ET = 14:00 UTC in summer (EDT). Change `14` → `15` when clocks fall back in November.
+> **Dormancy:** GitHub auto-disables scheduled workflows in repos with no
+> activity for 60 days. Over the offseason the schedules will switch
+> themselves off — re-enable all three from the Actions tab each spring.
 
 ### Verify it's working
 
+Open the **Actions** tab and check the latest run of each workflow. Locally:
+
 ```bash
-tail -f /root/mlb-hr-model/cron.log
-python -m src.scheduler --status
+git pull
+python -m src.scheduler --status     # today's run history
+python -m src.scheduler --show-waves # today's waves and pass times
 ```
 
 ---
@@ -288,7 +291,7 @@ All four live in [src/model/predict.py](src/model/predict.py) as module constant
 
 ## Operating costs
 
-See [docs/costs.md](docs/costs.md) for VPS + Odds API credit math, free-tier
+See [docs/costs.md](docs/costs.md) for Actions minutes + Odds API credit math, free-tier
 headroom, and the upgrade break-even rule.
 
 ---
@@ -317,8 +320,8 @@ The model runs on three layers of automation:
 
 | Layer | Frequency | How | What it does |
 |-------|-----------|-----|--------------|
-| Isotonic recalibration | Nightly (4 AM ET) | VPS cron | Retrains calibration layer using accumulated 2026 prediction outcomes. Fast (~30s), no Statcast download |
-| Current season refresh | Monthly | `monthly_retrain.ps1` (local) | Pulls fresh prediction CSVs from VPS, rebuilds current season Statcast months, full retrain, deploys new model |
+| Isotonic recalibration | Nightly (4 AM ET) | GitHub Actions | Refits calibration layer using accumulated prediction outcomes. Fast (~30s). No-ops until ~2,000 matched samples accumulate (`_MIN_RECAL_SAMPLES`), roughly two weeks of slate |
+| Current season refresh | Monthly | `monthly_retrain.ps1` (local) | Pulls prediction CSVs from GitHub, rebuilds current season Statcast months, full retrain, exports the slim table, pushes |
 | Full rebuild | Mid-season + offseason | `monthly_retrain.ps1 -FullRebuild` (local) | Rebuilds all seasons (2021–present), full retrain |
 
 ### Monthly retrain (run from your laptop)
@@ -335,13 +338,15 @@ The model runs on three layers of automation:
 ```
 
 The script automatically:
-1. Pulls latest prediction CSVs from VPS (for isotonic recalibration)
+1. Pulls latest prediction CSVs from GitHub (for isotonic recalibration)
 2. Deletes stale feature parquets for the current season
 3. Rebuilds feature tables with fresh Statcast data
 4. Retrains the model
-5. Commits the new `.joblib`, pushes to GitHub, deploys to VPS
+5. Exports `train_table_slim_90d.parquet` for the GitHub Actions runners
+6. Commits the new `.joblib` + slim table and pushes to GitHub
 
-> **First-time setup:** Update `$VPS_HOST` at the top of `monthly_retrain.ps1` with your server IP.
+> Step 5 is load-bearing. GitHub Actions has no access to your local
+> multi-GB train tables, so skipping it leaves the scheduled runs failing.
 
 ### Recommended cadence
 

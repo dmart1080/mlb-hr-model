@@ -1,29 +1,35 @@
 name: Nightly Isotonic Recalibration
 
-# Runs at 4:00 AM ET (08:00 UTC) every day.
-# Re-fits only the isotonic calibration layer on the current season's
-# prediction history without a full LightGBM retrain (~seconds, not minutes).
-# Commits the updated model back to the repo.
+# 4:23 AM ET daily. Mirrors the old VPS cron:
+#   0 8 * * * python -m src.model.train
+# except it runs --recal-only, which re-fits ONLY the isotonic calibration
+# layer from this season's accumulated (prediction -> outcome) pairs. It never
+# retrains LightGBM — the owner does full retrains manually from Windows.
 #
-# Requirements:
-#   - A trained model must already be committed in models/
-#   - Prediction CSVs must be present in data/predictions/ (committed by the
-#     morning/final workflows above)
+# Safe to leave enabled year-round: with too few matched samples it logs
+# "Recalibration skipped" and leaves the model untouched.
 on:
   schedule:
-    - cron: "0 8 * * *"
+    - cron: "23 8 * * *"
   workflow_dispatch: {}
+
+concurrency:
+  group: mlb-hr-model-commit
+  cancel-in-progress: false
+
+permissions:
+  contents: write
 
 jobs:
   nightly-recal:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -34,17 +40,40 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      # Recalibration fetches season outcomes from Statcast. Without a warm
+      # cache that is a full-season download on every run.
+      - name: Restore Statcast cache
+        uses: actions/cache@v4
+        with:
+          path: data/cache
+          key: statcast-${{ github.run_id }}
+          restore-keys: |
+            statcast-
+
       - name: Re-fit isotonic calibration layer
         run: python -m src.model.train --recal-only
 
       - name: Commit updated model
         run: |
           git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add models/
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A models/ || true
+
           if git diff --cached --quiet; then
-            echo "Recalibration produced no changes (not enough matched samples yet)."
-          else
-            git commit -m "chore: nightly isotonic recal $(date -u +%Y-%m-%d)"
-            git push
+            echo "Recalibration produced no change (not enough matched samples yet)."
+            exit 0
           fi
+
+          git commit -m "chore: nightly isotonic recal $(date -u '+%Y-%m-%d')"
+
+          for i in 1 2 3 4 5; do
+            if git pull --rebase --autostash origin "$GITHUB_REF_NAME" && git push; then
+              echo "Pushed on attempt $i."
+              exit 0
+            fi
+            echo "Push attempt $i failed — retrying."
+            sleep $((i * 5))
+          done
+          echo "Push failed after 5 attempts." >&2
+          exit 1

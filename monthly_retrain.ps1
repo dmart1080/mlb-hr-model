@@ -1,30 +1,32 @@
 # =============================================================================
 # MLB HR Model — Monthly Retrain Script
 # =============================================================================
-# Pulls fresh prediction CSVs from VPS, rebuilds current season months,
-# retrains the model, and deploys to the VPS in one command.
+# Pulls prediction CSVs down from GitHub, rebuilds current season months,
+# retrains the model, exports the slim carry-forward table, and pushes
+# everything back so GitHub Actions picks it up.
+#
+# The VPS is gone — all scheduled runs now happen in GitHub Actions
+# (.github/workflows/). That changes two things versus the old flow:
+#   - Prediction CSVs arrive via `git pull`, not scp from the server.
+#   - The slim 90-day train table MUST be regenerated and committed, because
+#     the Actions runners have no access to the multi-GB full tables.
 #
 # Usage:
 #   .\monthly_retrain.ps1                        # default: refresh current season
 #   .\monthly_retrain.ps1 -FullRebuild           # wipe + rebuild all 5 seasons
-#   .\monthly_retrain.ps1 -SkipVpsPull           # skip SSH steps (local only)
 #   .\monthly_retrain.ps1 -DryRun                # show what would happen, no changes
 #
 # Requirements:
-#   - SSH key auth configured for VPS (no password prompt)
-#   - VPS_HOST set below
 #   - Python venv at .venv\Scripts\python.exe
+#   - git remote configured and authenticated
 # =============================================================================
 
 param(
     [switch]$FullRebuild,
-    [switch]$SkipVpsPull,
     [switch]$DryRun
 )
 
 # ── CONFIG ────────────────────────────────────────────────────────────────────
-$VPS_HOST     = "root@5.161.226.89"       
-$VPS_DIR      = "/root/mlb-hr-model"
 $PYTHON       = ".venv\Scripts\python.exe"
 $CURRENT_YEAR = (Get-Date).Year
 $LOG_FILE     = "logs\monthly_retrain_$(Get-Date -Format 'yyyy-MM-dd').log"
@@ -54,11 +56,6 @@ function Run {
     Log "✓ Done: $desc" "Green"
 }
 
-function RunSsh {
-    param([string]$remote_cmd, [string]$desc)
-    Run "ssh $VPS_HOST `"$remote_cmd`"" $desc
-}
-
 # ── SETUP ─────────────────────────────────────────────────────────────────────
 New-Item -ItemType Directory -Force -Path "logs" | Out-Null
 New-Item -ItemType Directory -Force -Path "data\predictions" | Out-Null
@@ -67,35 +64,32 @@ Log "=" * 60 "Magenta"
 Log "MLB HR MODEL — MONTHLY RETRAIN" "Magenta"
 Log "Date      : $(Get-Date -Format 'yyyy-MM-dd HH:mm')" "Magenta"
 Log "Mode      : $(if ($FullRebuild) { 'FULL REBUILD' } elseif ($DryRun) { 'DRY RUN' } else { 'CURRENT SEASON REFRESH' })" "Magenta"
-Log "VPS       : $VPS_HOST" "Magenta"
 Log "Log file  : $LOG_FILE" "Magenta"
 Log "=" * 60 "Magenta"
 
-# ── STEP 1: Pull prediction CSVs from VPS ─────────────────────────────────────
-if (-not $SkipVpsPull) {
-    Log ""
-    Log "STEP 1/5 — Pulling prediction CSVs from VPS" "Yellow"
-    Log "These are used by isotonic recalibration in train.py"
+# ── STEP 1: Pull prediction CSVs from GitHub ──────────────────────────────────
+Log ""
+Log "STEP 1/6 — Pulling prediction CSVs from GitHub" "Yellow"
+Log "GitHub Actions commits every pass to data\predictions\; isotonic"
+Log "recalibration in train.py reads them back."
 
-    if ($DryRun) {
-        Log "  [DRY RUN] Would run: scp $VPS_HOST`:$VPS_DIR/data/predictions/*.csv data\predictions\" "Yellow"
-    } else {
-        $result = scp "${VPS_HOST}:${VPS_DIR}/data/predictions/*.csv" "data\predictions\" 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            $count = (Get-ChildItem "data\predictions\*.csv" -ErrorAction SilentlyContinue).Count
-            Log "✓ Pulled prediction CSVs ($count files in data\predictions\)" "Green"
-        } else {
-            Log "⚠ SCP failed — continuing without fresh prediction CSVs" "Yellow"
-            Log "  Isotonic recalibration will use existing local CSVs" "Yellow"
-        }
-    }
+if ($DryRun) {
+    Log "  [DRY RUN] Would run: git pull --rebase --autostash" "Yellow"
 } else {
-    Log "STEP 1/5 — Skipping VPS pull (--SkipVpsPull)" "Yellow"
+    $result = git pull --rebase --autostash 2>&1
+    $result | ForEach-Object { Add-Content -Path $LOG_FILE -Value $_ }
+    if ($LASTEXITCODE -eq 0) {
+        $count = (Get-ChildItem "data\predictions\*.csv" -ErrorAction SilentlyContinue).Count
+        Log "✓ Pulled from GitHub ($count prediction CSVs in data\predictions\)" "Green"
+    } else {
+        Log "⚠ git pull failed — continuing with existing local CSVs" "Yellow"
+        Log "  Resolve the conflict manually if this keeps happening." "Yellow"
+    }
 }
 
 # ── STEP 2: Delete stale parquets ────────────────────────────────────────────
 Log ""
-Log "STEP 2/5 — Clearing stale feature parquets" "Yellow"
+Log "STEP 2/6 — Clearing stale feature parquets" "Yellow"
 
 if ($FullRebuild) {
     Log "Full rebuild: deleting ALL monthly parquets and combined table"
@@ -121,7 +115,7 @@ if ($FullRebuild) {
 
 # ── STEP 3: Rebuild feature tables ───────────────────────────────────────────
 Log ""
-Log "STEP 3/5 — Rebuilding feature tables" "Yellow"
+Log "STEP 3/6 — Rebuilding feature tables" "Yellow"
 if ($FullRebuild) {
     Log "This will take 2-4 hours for a full 5-season rebuild"
 } else {
@@ -132,12 +126,20 @@ Run "$PYTHON -m src.features.build_features_multi_season" "Build feature tables"
 
 # ── STEP 4: Retrain model ────────────────────────────────────────────────────
 Log ""
-Log "STEP 4/5 — Retraining model" "Yellow"
+Log "STEP 4/6 — Retraining model" "Yellow"
 Run "$PYTHON -m src.model.train" "Train model"
 
-# ── STEP 5: Commit and push ───────────────────────────────────────────────────
+# ── STEP 5: Export slim carry-forward table ──────────────────────────────────
+# GitHub Actions runners only get what is committed. The full 2021-2026 table
+# is far too large for git, so export the last 90 days — enough to cover every
+# rolling window (max 30d) plus carry-forward lookback.
 Log ""
-Log "STEP 5/5 — Committing and deploying to VPS" "Yellow"
+Log "STEP 5/6 — Exporting slim 90-day table for GitHub Actions" "Yellow"
+Run "$PYTHON scripts\export_slim_table.py" "Export slim train table"
+
+# ── STEP 6: Commit and push ───────────────────────────────────────────────────
+Log ""
+Log "STEP 6/6 — Committing and pushing to GitHub" "Yellow"
 
 $commit_msg = if ($FullRebuild) {
     "chore: full rebuild retrain $(Get-Date -Format 'yyyy-MM-dd')"
@@ -149,16 +151,24 @@ if (-not $DryRun) {
     # Stage model and any changed source files
     Run "git add models\hr_model_lightgbm_calibrated_2021_2026.joblib" "Stage model"
 
-    # Stage the train marker so the VPS's daily cron sees the updated
+    # Stage the train marker so the nightly recal workflow sees the updated
     # last-trained game_date and no-ops until the next monthly retrain.
     if (Test-Path "models\last_trained_game_date.txt") {
         Run "git add models\last_trained_game_date.txt" "Stage train marker"
     }
 
-    # Stage the HP ump target-encoding lookup so VPS inference can apply
+    # Stage the HP ump target-encoding lookup so Actions inference applies
     # the same hp_ump_hr_factor used at train time.
     if (Test-Path "models\ump_factor_lookup.json") {
         Run "git add models\ump_factor_lookup.json" "Stage ump factor lookup"
+    }
+
+    # Stage the slim table — without this, every GitHub Actions run fails with
+    # "No train_table_*.parquet found in data/processed."
+    if (Test-Path "data\processed\train_table_slim_90d.parquet") {
+        Run "git add -f data\processed\train_table_slim_90d.parquet" "Stage slim train table"
+    } else {
+        Log "⚠ Slim table missing — GitHub Actions runs will fail until it exists" "Red"
     }
 
     # Also stage any modified source files
@@ -172,19 +182,13 @@ if (-not $DryRun) {
     if ($status) {
         Run "git commit -m `"$commit_msg`"" "Commit"
         Run "git push" "Push to GitHub"
-
-        if (-not $SkipVpsPull) {
-            Log ""
-            Log "Deploying to VPS..."
-            RunSsh "cd $VPS_DIR && source .venv/bin/activate && git pull" "Pull on VPS"
-            Log "✓ VPS updated — new model active on next cron run" "Green"
-        }
+        Log "✓ Pushed — GitHub Actions picks up the new model on its next run" "Green"
     } else {
         Log "Nothing to commit — model unchanged" "Yellow"
     }
 } else {
     Log "  [DRY RUN] Would commit: $commit_msg" "Yellow"
-    Log "  [DRY RUN] Would push to GitHub and pull on VPS" "Yellow"
+    Log "  [DRY RUN] Would push to GitHub" "Yellow"
 }
 
 # ── SUMMARY ───────────────────────────────────────────────────────────────────

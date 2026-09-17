@@ -67,7 +67,10 @@ _MIN_RECAL_SAMPLES = 2000
 
 # Current season year — recalibration only pulls data from this year's
 # prediction CSVs so it doesn't mix in stale prior-season probs.
-_RECAL_SEASON = 2026
+# Derived from the run date rather than hardcoded, so the nightly GitHub
+# Actions recalibration keeps working after the calendar rolls over instead
+# of silently re-fitting on a stale season forever.
+_RECAL_SEASON = datetime.now().year
 
 
 # ---------------------------------------------------------------------------

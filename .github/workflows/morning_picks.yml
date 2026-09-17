@@ -1,29 +1,40 @@
 name: Morning Picks
 
-# Runs at 10:00 AM ET (14:00 UTC) every day.
-# Fetches yesterday's Statcast data, builds today's features, and generates
-# morning HR predictions (probable starters, early lines).
-# Prediction CSV is committed back to the repo so the nightly recal can read it.
+# 10:17 AM ET daily. Mirrors the old VPS cron:
+#   0 14 * * * python -m src.scheduler --pass morning
+#
+# src.scheduler (not predict.py directly) is the correct entry point — it runs
+# build_today_features first, then predict, and records the run in
+# data/predictions/run_log.csv so the final passes know what already ran.
+#
+# Minute is offset from :00 because on-the-hour slots are GitHub's most
+# contended and are the likeliest to be dropped.
 on:
   schedule:
-    - cron: "0 14 * * *"
-  workflow_dispatch:          # allow manual trigger from Actions UI
-    inputs:
-      date:
-        description: "Date to predict (YYYY-MM-DD). Leave blank for today."
-        required: false
-        default: ""
+    - cron: "17 14 * * *"
+  workflow_dispatch: {}
+
+# Serialize against the other two workflows — all three commit to the same
+# branch, so overlapping runs would race on push. Never cancel: a cancelled
+# run loses the prediction CSV it was about to commit.
+concurrency:
+  group: mlb-hr-model-commit
+  cancel-in-progress: false
+
+permissions:
+  contents: write
 
 jobs:
   morning-picks:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          # Full history: the push step rebases onto origin before pushing.
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -34,29 +45,49 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      # data/cache/ is gitignored and dies with the runner. Without this the
+      # Statcast fetch re-downloads the rolling window on every single run.
+      - name: Restore Statcast cache
+        uses: actions/cache@v4
+        with:
+          path: data/cache
+          key: statcast-${{ github.run_id }}
+          restore-keys: |
+            statcast-
+
       - name: Collect yesterday's Statcast data
         run: python -m src.data_sources.collect_daily_statcast
 
-      - name: Run morning prediction pass
+      - name: Run morning pass
         env:
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-        run: |
-          if [ -n "${{ github.event.inputs.date }}" ]; then
-            python -m src.model.predict --run-type morning --date "${{ github.event.inputs.date }}"
-          else
-            python -m src.model.predict --run-type morning
-          fi
+        run: python -m src.scheduler --pass morning
 
-      - name: Commit prediction CSV
+      - name: Commit predictions
         run: |
           git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add data/predictions/
-          # Only commit if there's something new
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # predict.py can exit before creating this dir (off-day, no slate),
+          # which would make a bare `git add` fail and kill the job.
+          mkdir -p data/predictions
+          git add -A data/predictions/ || true
+
           if git diff --cached --quiet; then
-            echo "No new prediction file to commit."
-          else
-            git commit -m "chore: morning predictions $(date -u +%Y-%m-%d)"
-            git push
+            echo "No new predictions to commit."
+            exit 0
           fi
+
+          git commit -m "chore: morning picks $(date -u '+%Y-%m-%d %H:%M UTC')"
+
+          for i in 1 2 3 4 5; do
+            if git pull --rebase --autostash origin "$GITHUB_REF_NAME" && git push; then
+              echo "Pushed on attempt $i."
+              exit 0
+            fi
+            echo "Push attempt $i failed — retrying."
+            sleep $((i * 5))
+          done
+          echo "Push failed after 5 attempts." >&2
+          exit 1

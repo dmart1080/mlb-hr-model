@@ -1,34 +1,41 @@
 name: Final Picks
 
-# Runs every 30 minutes from 1:00 PM – midnight ET (17:00–04:00 UTC).
-# Generates final predictions with confirmed lineups and latest odds lines.
-# Each run overwrites the day's final CSV so only the latest pass is kept.
+# Every 30 min across the slate window. Mirrors the old VPS cron:
+#   */30 * * * * python -m src.scheduler --auto-final
 #
-# Two cron expressions are needed because cron doesn't support OR across
-# day-boundary hour ranges in a single expression:
-#   - 17:00–23:30 UTC  (1:00 PM – 7:30 PM ET, pre-midnight)
-#   - 00:00–04:00 UTC  (8:00 PM – 12:00 AM ET, post-midnight)
+# --auto-final is cheap and self-deduping: it reads today's game times, builds
+# waves, and fires a final pass only for waves whose window just opened and
+# that are not already recorded in data/predictions/run_log.csv. When nothing
+# is due it prints one line and exits, so running it on a wide window is fine.
+#
+# Because the scheduler does its own ET-aware wave math (now_et()), the cron
+# window only has to be wide enough to contain the slate. It is deliberately
+# generous so the US daylight-saving shift in November needs no edit:
+#   16:00-23:59 UTC = 12:00 PM - 7:59 PM ET (EDT)  /  11:00 AM - 6:59 PM (EST)
+#   00:00-04:59 UTC =  8:00 PM - 12:59 AM ET (EDT) /  7:00 PM - 11:59 PM (EST)
 on:
   schedule:
-    - cron: "*/30 17-23 * * *"    # 1:00 PM – 7:30 PM ET
-    - cron: "*/30 0-4  * * *"     # 7:30 PM – 12:00 AM ET
-  workflow_dispatch:
-    inputs:
-      date:
-        description: "Date to predict (YYYY-MM-DD). Leave blank for today."
-        required: false
-        default: ""
+    - cron: "*/30 16-23 * * *"
+    - cron: "*/30 0-4 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: mlb-hr-model-commit
+  cancel-in-progress: false
+
+permissions:
+  contents: write
 
 jobs:
   final-picks:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -39,25 +46,42 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run final prediction pass
+      - name: Restore Statcast cache
+        uses: actions/cache@v4
+        with:
+          path: data/cache
+          key: statcast-${{ github.run_id }}
+          restore-keys: |
+            statcast-
+
+      - name: Run auto-final pass
         env:
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-        run: |
-          if [ -n "${{ github.event.inputs.date }}" ]; then
-            python -m src.model.predict --run-type final --date "${{ github.event.inputs.date }}"
-          else
-            python -m src.model.predict --run-type final
-          fi
+        run: python -m src.scheduler --auto-final
 
-      - name: Commit prediction CSV
+      - name: Commit predictions
         run: |
           git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add data/predictions/
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          mkdir -p data/predictions
+          git add -A data/predictions/ || true
+
           if git diff --cached --quiet; then
-            echo "No changes to commit."
-          else
-            git commit -m "chore: final predictions $(date -u +%Y-%m-%d %H:%M UTC)"
-            git push
+            echo "Nothing due this tick — no changes to commit."
+            exit 0
           fi
+
+          git commit -m "chore: final picks $(date -u '+%Y-%m-%d %H:%M UTC')"
+
+          for i in 1 2 3 4 5; do
+            if git pull --rebase --autostash origin "$GITHUB_REF_NAME" && git push; then
+              echo "Pushed on attempt $i."
+              exit 0
+            fi
+            echo "Push attempt $i failed — retrying."
+            sleep $((i * 5))
+          done
+          echo "Push failed after 5 attempts." >&2
+          exit 1

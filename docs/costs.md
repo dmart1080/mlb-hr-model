@@ -1,18 +1,36 @@
 # Operating Costs
 
 Running totals and per-call math for the services that power this model.
-Recalculate whenever cron cadence, game count, or market list changes.
+Recalculate whenever schedule cadence, game count, or market list changes.
 
 ## Summary
 
 | Service | Plan | Monthly cost | Notes |
 |---|---|---|---|
-| Hetzner VPS (CX22, Ashburn) | Shared 2 vCPU / 2 GB RAM | ~$4 / mo | Hosts cron + Python env |
+| GitHub Actions | Free tier | $0 (public repo) | Replaced the VPS. See the runner-minutes note below — a **private** repo can exceed the free allowance |
 | The Odds API | Free tier (500 credits / mo) | $0 | ~16 credits per pass — see below |
 | MLB Stats API | Free | $0 | Schedule, lineups, live weather, venue |
 | pybaseball / Statcast | Free | $0 | Backtest outcomes for recap |
 | Discord webhook | Free | $0 | Pick & recap delivery |
-| **Total** | | **~$4 / mo** | |
+| **Total** | | **$0 / mo** | Was ~$4 / mo on the Hetzner VPS |
+
+## GitHub Actions runner minutes
+
+Public repositories get unlimited Actions minutes, so hosting is free. Private
+repositories get 2,000 minutes/month on the Free plan, and this schedule can
+run past that:
+
+| Workflow | Runs/day | ~Min/run | Min/day |
+|---|---|---|---|
+| `final_picks` (`*/30` over a 13-hour window) | 26 | ~2 | ~52 |
+| `morning_picks` | 1 | ~3 | ~3 |
+| `nightly_recal` | 1 | ~2 | ~2 |
+| **Total** | | | **~57/day → ~1,700/mo** |
+
+That fits 2,000 with little margin, and only during the season. If the repo is
+private and you want more headroom, widen the final-picks cron to hourly
+(`0 16-23,0-4 * * *`) — `--auto-final` uses a 240-minute lookback, so it still
+catches every wave, just with coarser timing.
 
 ## Odds API credit math
 
@@ -37,12 +55,12 @@ of each day and passes `--no-force-refresh` to predict for every subsequent
 wave. Waves 2+ reuse the 12h cache so they cost 0 credits. See
 [src/scheduler.py](../src/scheduler.py) `--auto-final` branch.
 
-### Monthly burn (current cron)
+### Monthly burn (current schedule)
 
-Crontab on VPS:
+GitHub Actions (`.github/workflows/final_picks.yml`):
 
-- `*/30 * * * * ... --auto-final` → fires each wave as due; first wave refreshes odds, waves 2+ use cache
-- `*/15 * * * * ... CLV_ENABLED=true --auto-clv` → once/day, latest wave only, deduped
+- `*/30 16-23,0-4 * * *` → `--auto-final` fires each wave as due; first wave refreshes odds, waves 2+ use cache
+- CLV snapshots (`--auto-clv`) have no workflow yet — the numbers below assume it runs
 
 | Activity | Credits/day | Credits/month |
 |---|---|---|

@@ -1,0 +1,3 @@
+# Keeps data/predictions/ present in fresh checkouts.
+# GitHub Actions writes prediction CSVs and run_log.csv here; the nightly
+# isotonic recalibration reads them back.
