@@ -43,6 +43,7 @@ from optuna.integration import LightGBMPruningCallback
 
 from src.logging_config import configure_logging
 from src.model.train import (
+    FEATURE_COLS,
     HOLDOUT_DAYS,
     apply_shrinkage,
     calendar_split,
@@ -62,86 +63,9 @@ STUDY_PKL     = MODELS_DIR / "optuna_study.pkl"
 DEFAULT_N_TRIALS = 100
 RANDOM_SEED      = 42
 
-# Mirror of train.py's feature_cols (kept here as a literal so tune.py stays
-# fully decoupled from train.py's internals). Any change in train.py must
-# be mirrored here. The disabled hp_ump_hr_factor entry stays disabled.
-FEATURE_COLS: list[str] = [
-    "b_hr_rate_14", "b_barrel_rate_14", "b_ev_mean_14", "b_la_mean_14",
-    "b_hardhit_rate_14", "b_fb_rate_14", "b_k_rate_14", "b_bb_rate_14",
-    "b_ev_mean_7", "b_hardhit_rate_7",
-    "b_ev_trend", "b_hardhit_trend", "b_barrel_trend", "b_hr_trend",
-    "b_hr_rate_szn", "b_barrel_rate_szn", "b_ev_mean_szn", "b_la_mean_szn",
-    "b_hardhit_rate_szn", "b_fb_rate_szn",
-    "b_hr_rate_14_vsL", "b_hr_rate_14_vsR",
-    "b_hardhit_rate_14_vsL", "b_hardhit_rate_14_vsR",
-    "b_barrel_rate_14_vsL", "b_barrel_rate_14_vsR",
-    "b_hr_rate_szn_vsL", "b_hr_rate_szn_vsR",
-    "b_hardhit_rate_szn_vsL", "b_hardhit_rate_szn_vsR",
-    "b_barrel_rate_szn_vsL", "b_barrel_rate_szn_vsR",
-    "b_hr_rate_home", "b_hr_rate_away", "b_hr_rate_home_edge",
-    "b_hardhit_rate_home", "b_hardhit_rate_away",
-    "b_barrel_rate_home", "b_barrel_rate_away",
-    "is_home_game", "same_hand_matchup",
-    "p_hr_allowed_rate_30", "p_ev_allowed_mean_30",
-    "p_hardhit_allowed_rate_30", "p_fb_allowed_rate_30",
-    "p_barrel_allowed_rate_30", "p_k_rate_30", "p_bb_rate_30",
-    "p_hr_allowed_rate_30_vsL", "p_hr_allowed_rate_30_vsR",
-    "p_hardhit_allowed_rate_30_vsL", "p_hardhit_allowed_rate_30_vsR",
-    "p_barrel_allowed_rate_30_vsL", "p_barrel_allowed_rate_30_vsR",
-    "p_hr_allowed_rate_szn", "p_ev_allowed_mean_szn",
-    "p_hardhit_allowed_rate_szn", "p_fb_allowed_rate_szn",
-    "p_barrel_allowed_rate_szn",
-    "ev_edge_14_30", "hardhit_edge_14_30", "fb_edge_14_30",
-    "barrel_edge_14_30", "hr_rate_edge_14_30",
-    "k_rate_edge_14_30", "bb_rate_edge_14_30",
-    "k_rate_interaction_14_30", "bb_rate_interaction_14_30",
-    "contact_pressure_14_30", "discipline_balance_14_30",
-    "hr_rate_edge_14_30_vsL", "hr_rate_edge_14_30_vsR",
-    "hardhit_edge_14_30_vsL", "hardhit_edge_14_30_vsR",
-    "barrel_edge_14_30_vsL", "barrel_edge_14_30_vsR",
-    "temp_f", "wind_hr_impact", "wind_out_strong", "wind_in_strong",
-    "temp_above_75", "temp_above_85", "is_indoor",
-    "park_factor_hr",
-    "batting_order_pos", "is_top_of_order", "expected_pa_today",
-    "p_fb_velo_30", "p_fb_pct_30", "p_offspeed_pct_30", "p_fb_velo_trend",
-    "b_days_rest", "p_days_rest", "p_is_short_rest",
-    "b_pull_air_rate_14", "b_pull_air_rate_szn",
-    "b_pull_air_hr_rate_14", "b_pull_air_hr_rate_szn",
-    "b_hr_rate_vs_fb_14",  "b_hr_rate_vs_fb_szn",
-    "b_hr_rate_vs_brk_14", "b_hr_rate_vs_brk_szn",
-    "b_hr_rate_vs_os_14",  "b_hr_rate_vs_os_szn",
-    "p_fb_usage_30", "p_brk_usage_30", "p_os_usage_30",
-    "p_hr_rate_vs_fb_30", "p_hr_rate_vs_brk_30", "p_hr_rate_vs_os_30",
-    "matchup_fb_30", "matchup_brk_30", "matchup_os_30",
-    "matchup_best_30",
-    "pull_x_park",
-    "p_pitches_last_start", "p_ip_last_start", "p_is_opener", "p_workload_score",
-    "p_fatigue_index", "p_workload_x_rest",
-    "opener_x_hardhit", "opener_x_barrel",
-    "b_iso_14", "b_iso_szn", "b_iso_career",
-    "b_iso_career_vsL", "b_iso_career_vsR",
-    "iso_x_park", "iso_x_wind",
-    "b_hr_rate_career_vsL", "b_hr_rate_career_vsR",
-    "b_hardhit_career_vsL", "b_hardhit_career_vsR",
-    "b_platoon_hr_edge", "platoon_edge_x_iso",
-    "b_hr_rate_blend_vsL", "b_hr_rate_blend_vsR",
-    "b_sweet_spot_rate_14", "b_sweet_spot_rate_30", "b_sweet_spot_rate_szn",
-    "sweet_spot_x_park", "sweet_spot_x_wind", "sweet_spot_x_poor_command",
-    "b_pa_30", "b_hr_rate_30", "b_barrel_rate_30", "b_ev_mean_30",
-    "b_hardhit_rate_30", "b_k_rate_30", "b_bb_rate_30",
-    "hr_rate_edge_30_30", "hardhit_edge_30_30", "barrel_edge_30_30",
-    "p_command_30", "p_command_szn", "p_kbb_ratio_30",
-    "barrel_x_poor_command", "hr30_x_poor_command",
-    "p_spin_rate_fb_30", "p_extension_30", "p_pfx_z_fb_30",
-    "p_pfx_x_fb_30", "p_stuff_score_30",
-    "barrel_x_weak_stuff", "sweet_spot_x_weak_stuff",
-    "b_hr_last_7d", "b_games_since_last_hr", "b_ev_hot_flag",
-    "b_contact_hot_flag", "b_hr_streak", "b_avg_ev_7d",
-    "hot_x_park", "hot_x_iso", "hr7d_x_park",
-    "t_hr_rate_14", "t_hr_rate_szn", "t_hardhit_rate_14", "t_ev_mean_14",
-    "team_hr_x_batter_barrel", "team_hr_x_sweet_spot",
-    "park_pull_factor", "pull_x_park_direction",
-]
+# FEATURE_COLS is imported from train.py above — it is the single source
+# of truth. This file used to keep its own literal copy, which drifted
+# 9 features out of sync and made Optuna tune the wrong model.
 
 
 # ---------------------------------------------------------------------------

@@ -74,6 +74,135 @@ _RECAL_SEASON = datetime.now().year
 
 
 # ---------------------------------------------------------------------------
+# Canonical feature list — THE single source of truth.
+#
+# Hoisted to module level (was inline in train_baseline) so src/model/tune.py
+# imports it instead of keeping a second copy. The duplicate had silently
+# drifted 9 features out of sync, which meant Optuna was tuning
+# hyperparameters for a different model than the one that actually trained.
+# Add a new feature here and tune.py picks it up automatically.
+# ---------------------------------------------------------------------------
+FEATURE_COLS: list[str] = [
+    "b_hr_rate_14", "b_barrel_rate_14", "b_ev_mean_14", "b_la_mean_14",
+    "b_hardhit_rate_14", "b_fb_rate_14", "b_k_rate_14", "b_bb_rate_14",
+    "b_ev_mean_7", "b_hardhit_rate_7",
+    "b_ev_trend", "b_hardhit_trend", "b_barrel_trend", "b_hr_trend",
+    "b_hr_rate_szn", "b_barrel_rate_szn", "b_ev_mean_szn", "b_la_mean_szn",
+    "b_hardhit_rate_szn", "b_fb_rate_szn",
+    # Batch 1 (2026-05-04): xwOBAcon + 7-game brl/BBE
+    # xwOBAcon (mean of estimated_woba_using_speedangle on contact, capped
+    # at 2.0). 14d uses MIN_BBE=10 in fast path; 30d uses MIN_BBE=15 in
+    # _compute_batter_30d. 7-game brl/BBE uses MIN_BBE=8 over the last
+    # seven distinct game_dates.
+    "b_xwobacon_14", "b_xwobacon_30", "b_brl_per_bbe_7",
+    # Batch 2 (2026-06-09): pitch-mix vulnerability — O-swing% and whiff rate
+    # chase = swings on OOZ pitches / total OOZ pitches; whiff = misses / swings
+    # Both computed on pitch-level Statcast (plate_x/z + sz_top/bot).
+    "b_chase_rate_14", "b_chase_rate_szn",
+    "b_whiff_rate_14", "b_whiff_rate_szn",
+    "b_hr_rate_14_vsL", "b_hr_rate_14_vsR",
+    "b_hardhit_rate_14_vsL", "b_hardhit_rate_14_vsR",
+    "b_barrel_rate_14_vsL", "b_barrel_rate_14_vsR",
+    "b_hr_rate_szn_vsL", "b_hr_rate_szn_vsR",
+    "b_hardhit_rate_szn_vsL", "b_hardhit_rate_szn_vsR",
+    "b_barrel_rate_szn_vsL", "b_barrel_rate_szn_vsR",
+    "b_hr_rate_home", "b_hr_rate_away", "b_hr_rate_home_edge",
+    "b_hardhit_rate_home", "b_hardhit_rate_away",
+    "b_barrel_rate_home", "b_barrel_rate_away",
+    "is_home_game", "same_hand_matchup",
+    "p_hr_allowed_rate_30", "p_ev_allowed_mean_30",
+    "p_hardhit_allowed_rate_30", "p_fb_allowed_rate_30",
+    "p_barrel_allowed_rate_30", "p_k_rate_30", "p_bb_rate_30",
+    "p_hr_allowed_rate_30_vsL", "p_hr_allowed_rate_30_vsR",
+    "p_hardhit_allowed_rate_30_vsL", "p_hardhit_allowed_rate_30_vsR",
+    "p_barrel_allowed_rate_30_vsL", "p_barrel_allowed_rate_30_vsR",
+    "p_hr_allowed_rate_szn", "p_ev_allowed_mean_szn",
+    "p_hardhit_allowed_rate_szn", "p_fb_allowed_rate_szn",
+    "p_barrel_allowed_rate_szn",
+    "ev_edge_14_30", "hardhit_edge_14_30", "fb_edge_14_30",
+    "barrel_edge_14_30", "hr_rate_edge_14_30",
+    "k_rate_edge_14_30", "bb_rate_edge_14_30",
+    "k_rate_interaction_14_30", "bb_rate_interaction_14_30",
+    "contact_pressure_14_30", "discipline_balance_14_30",
+    "hr_rate_edge_14_30_vsL", "hr_rate_edge_14_30_vsR",
+    "hardhit_edge_14_30_vsL", "hardhit_edge_14_30_vsR",
+    "barrel_edge_14_30_vsL", "barrel_edge_14_30_vsR",
+    "temp_f", "wind_hr_impact", "wind_out_strong", "wind_in_strong",
+    "temp_above_75", "temp_above_85", "is_indoor",
+    "park_factor_hr",
+    "batting_order_pos", "is_top_of_order", "expected_pa_today",
+    # NOTE: relief_pa_pct removed — it's computed from the completed game
+    # (fraction of PAs against relievers) so it's unavailable at inference
+    # time (always 0.0). It was the #1 feature by importance (6.7%) which
+    # means the model was heavily relying on a signal that vanishes at
+    # prediction time, degrading live accuracy.
+    "p_fb_velo_30", "p_fb_pct_30", "p_offspeed_pct_30", "p_fb_velo_trend",
+    "b_days_rest", "p_days_rest", "p_is_short_rest",
+    # Pulled air ball rate (fly ball + line drive to pull side only)
+    "b_pull_air_rate_14", "b_pull_air_rate_szn",
+    "b_pull_air_hr_rate_14", "b_pull_air_hr_rate_szn",
+    # Batter HR rate vs pitch type groups (14d + season)
+    "b_hr_rate_vs_fb_14",  "b_hr_rate_vs_fb_szn",
+    "b_hr_rate_vs_brk_14", "b_hr_rate_vs_brk_szn",
+    "b_hr_rate_vs_os_14",  "b_hr_rate_vs_os_szn",
+    # Pitcher pitch-type usage (30d)
+    "p_fb_usage_30", "p_brk_usage_30", "p_os_usage_30",
+    # Pitcher HR allowed by pitch type (30d)
+    "p_hr_rate_vs_fb_30", "p_hr_rate_vs_brk_30", "p_hr_rate_vs_os_30",
+    # Matchup interaction terms (batter_hr_vs_X * pitcher_usage_X)
+    "matchup_fb_30", "matchup_brk_30", "matchup_os_30",
+    "matchup_best_30",
+    # Pulled air ball rate × park factor
+    "pull_air_x_park",
+    # Pitcher workload + opener flag
+    "p_pitches_last_start", "p_ip_last_start", "p_is_opener", "p_workload_score",
+    "p_fatigue_index", "p_workload_x_rest",
+    "opener_x_hardhit", "opener_x_barrel",
+    # ISO (Isolated Power)
+    "b_iso_14", "b_iso_szn", "b_iso_career",
+    "b_iso_career_vsL", "b_iso_career_vsR",
+    "iso_x_park", "iso_x_wind",
+    # Career platoon splits
+    "b_hr_rate_career_vsL", "b_hr_rate_career_vsR",
+    "b_hardhit_career_vsL", "b_hardhit_career_vsR",
+    "b_platoon_hr_edge", "platoon_edge_x_iso",
+    "b_hr_rate_blend_vsL", "b_hr_rate_blend_vsR",
+    # Sweet spot rate (LA 8-32°, EV >= 98 mph)
+    "b_sweet_spot_rate_14", "b_sweet_spot_rate_30", "b_sweet_spot_rate_szn",
+    "sweet_spot_x_park", "sweet_spot_x_wind", "sweet_spot_x_poor_command",
+    # Batter 30-day rolling window
+    "b_pa_30", "b_hr_rate_30", "b_barrel_rate_30", "b_ev_mean_30",
+    "b_hardhit_rate_30", "b_k_rate_30", "b_bb_rate_30",
+    "hr_rate_edge_30_30", "hardhit_edge_30_30", "barrel_edge_30_30",
+    # Pitcher command (K% - BB%)
+    "p_command_30", "p_command_szn", "p_kbb_ratio_30",
+    "barrel_x_poor_command", "hr30_x_poor_command",
+    # Pitcher stuff quality (spin, extension, movement)
+    "p_spin_rate_fb_30", "p_extension_30", "p_pfx_z_fb_30",
+    "p_pfx_x_fb_30", "p_stuff_score_30",
+    "barrel_x_weak_stuff", "sweet_spot_x_weak_stuff",
+    # Batter streaks & consistency
+    "b_hr_last_7d", "b_games_since_last_hr", "b_ev_hot_flag",
+    "b_contact_hot_flag", "b_hr_streak", "b_avg_ev_7d",
+    "hot_x_park", "hot_x_iso", "hr7d_x_park",
+    # Lineup context (team HR rate)
+    "t_hr_rate_14", "t_hr_rate_szn", "t_hardhit_rate_14", "t_ev_mean_14",
+    "team_hr_x_batter_barrel", "team_hr_x_sweet_spot",
+    # Ballpark direction factor
+    "park_pull_factor", "pull_x_park_direction",
+    # HP umpire features — disabled 2026-04-26 after smoke runs.
+    # Both raw hp_ump_id (LGBM categorical) and target-encoded
+    # hp_ump_hr_factor underperformed the no-ump baseline on the
+    # 2024-09 → 2025-09 test window (ROC-AUC −0.003, top-1% lift −0.15).
+    # Data is still collected (hp_ump_id column populated on every parquet
+    # row) and the factor lookup / merge code is left intact, so flipping
+    # this back on is one line. Re-evaluate after a longer test window
+    # accumulates 2026 data.
+    # "hp_ump_hr_factor",
+]
+
+
+# ---------------------------------------------------------------------------
 # Formatting helpers
 # ---------------------------------------------------------------------------
 
@@ -216,6 +345,54 @@ def _train_table_max_date(train_path: Path) -> str | None:
     except Exception as e:
         logger.warning("Could not read game_date from %s: %s", train_path.name, e)
         return None
+
+
+def _warn_if_holdout_window_moved(holdout_df: pd.DataFrame) -> None:
+    """
+    Compare this run's holdout window against the one recorded in
+    baseline_metrics.json and warn loudly when they differ.
+
+    The holdout is deliberately the LAST HOLDOUT_DAYS days of the train table
+    (see the split in train_baseline) — that ordering is what keeps it free of
+    lookahead leakage, so it must stay rolling rather than pinned to fixed
+    dates. The cost of rolling is that rebuilding the train table silently
+    moves the window, which invalidates any acceptance gate measured on the
+    previous one (e.g. "top-5% lift >= 2.42, ROC-AUC >= 0.6423"). Comparing a
+    new feature's lift across two different windows is meaningless.
+
+    This function does not change the split. It only makes that move visible,
+    so a moved window is a decision instead of an accident.
+    """
+    if holdout_df.empty or not BASELINE_METRICS_PATH.exists():
+        return
+    try:
+        with open(BASELINE_METRICS_PATH) as f:
+            prev = json.load(f).get("holdout_metrics") or {}
+    except Exception as e:
+        logger.debug("Could not read previous holdout window: %s", e)
+        return
+
+    prev_start, prev_end = prev.get("start_date"), prev.get("end_date")
+    if not prev_start or not prev_end:
+        return
+
+    cur_start = str(holdout_df["game_date"].min().date())
+    cur_end   = str(holdout_df["game_date"].max().date())
+    if (cur_start, cur_end) == (prev_start, prev_end):
+        logger.info(
+            "Holdout window unchanged (%s -> %s) — metrics are directly "
+            "comparable to the previous baseline.", cur_start, cur_end,
+        )
+        return
+
+    logger.warning(
+        "HOLDOUT WINDOW MOVED: %s -> %s (was %s -> %s). The new holdout "
+        "metrics are NOT comparable to the previous baseline, because they "
+        "score a different set of games. Any feature-acceptance threshold "
+        "carried over from the old window (e.g. top-5%% lift >= 2.42) must be "
+        "re-baselined on this window before you can use it as a gate.",
+        cur_start, cur_end, prev_start, prev_end,
+    )
 
 
 def should_retrain(train_path: Path, *, force: bool = False) -> bool:
@@ -903,6 +1080,7 @@ def train_baseline(train_path: Path, *, tune: bool = False) -> TrainResult:
         len(holdout_df), len(df),
         df["game_date"].max().date() if len(df) else None,
     )
+    _warn_if_holdout_window_moved(holdout_df)
 
     # Normalize ump id dtype (Int64 survives fillna(0) and works as LGBM
     # categorical) and seed the factor column as league-average so the
@@ -914,124 +1092,10 @@ def train_baseline(train_path: Path, *, tune: bool = False) -> TrainResult:
     df["hp_ump_hr_factor"]         = 1.0
     holdout_df["hp_ump_hr_factor"] = 1.0
 
-    feature_cols = [
-        "b_hr_rate_14", "b_barrel_rate_14", "b_ev_mean_14", "b_la_mean_14",
-        "b_hardhit_rate_14", "b_fb_rate_14", "b_k_rate_14", "b_bb_rate_14",
-        "b_ev_mean_7", "b_hardhit_rate_7",
-        "b_ev_trend", "b_hardhit_trend", "b_barrel_trend", "b_hr_trend",
-        "b_hr_rate_szn", "b_barrel_rate_szn", "b_ev_mean_szn", "b_la_mean_szn",
-        "b_hardhit_rate_szn", "b_fb_rate_szn",
-        # Batch 1 (2026-05-04): xwOBAcon + 7-game brl/BBE
-        # xwOBAcon (mean of estimated_woba_using_speedangle on contact, capped
-        # at 2.0). 14d uses MIN_BBE=10 in fast path; 30d uses MIN_BBE=15 in
-        # _compute_batter_30d. 7-game brl/BBE uses MIN_BBE=8 over the last
-        # seven distinct game_dates.
-        "b_xwobacon_14", "b_xwobacon_30", "b_brl_per_bbe_7",
-        # Batch 2 (2026-06-09): pitch-mix vulnerability — O-swing% and whiff rate
-        # chase = swings on OOZ pitches / total OOZ pitches; whiff = misses / swings
-        # Both computed on pitch-level Statcast (plate_x/z + sz_top/bot).
-        "b_chase_rate_14", "b_chase_rate_szn",
-        "b_whiff_rate_14", "b_whiff_rate_szn",
-        "b_hr_rate_14_vsL", "b_hr_rate_14_vsR",
-        "b_hardhit_rate_14_vsL", "b_hardhit_rate_14_vsR",
-        "b_barrel_rate_14_vsL", "b_barrel_rate_14_vsR",
-        "b_hr_rate_szn_vsL", "b_hr_rate_szn_vsR",
-        "b_hardhit_rate_szn_vsL", "b_hardhit_rate_szn_vsR",
-        "b_barrel_rate_szn_vsL", "b_barrel_rate_szn_vsR",
-        "b_hr_rate_home", "b_hr_rate_away", "b_hr_rate_home_edge",
-        "b_hardhit_rate_home", "b_hardhit_rate_away",
-        "b_barrel_rate_home", "b_barrel_rate_away",
-        "is_home_game", "same_hand_matchup",
-        "p_hr_allowed_rate_30", "p_ev_allowed_mean_30",
-        "p_hardhit_allowed_rate_30", "p_fb_allowed_rate_30",
-        "p_barrel_allowed_rate_30", "p_k_rate_30", "p_bb_rate_30",
-        "p_hr_allowed_rate_30_vsL", "p_hr_allowed_rate_30_vsR",
-        "p_hardhit_allowed_rate_30_vsL", "p_hardhit_allowed_rate_30_vsR",
-        "p_barrel_allowed_rate_30_vsL", "p_barrel_allowed_rate_30_vsR",
-        "p_hr_allowed_rate_szn", "p_ev_allowed_mean_szn",
-        "p_hardhit_allowed_rate_szn", "p_fb_allowed_rate_szn",
-        "p_barrel_allowed_rate_szn",
-        "ev_edge_14_30", "hardhit_edge_14_30", "fb_edge_14_30",
-        "barrel_edge_14_30", "hr_rate_edge_14_30",
-        "k_rate_edge_14_30", "bb_rate_edge_14_30",
-        "k_rate_interaction_14_30", "bb_rate_interaction_14_30",
-        "contact_pressure_14_30", "discipline_balance_14_30",
-        "hr_rate_edge_14_30_vsL", "hr_rate_edge_14_30_vsR",
-        "hardhit_edge_14_30_vsL", "hardhit_edge_14_30_vsR",
-        "barrel_edge_14_30_vsL", "barrel_edge_14_30_vsR",
-        "temp_f", "wind_hr_impact", "wind_out_strong", "wind_in_strong",
-        "temp_above_75", "temp_above_85", "is_indoor",
-        "park_factor_hr",
-        "batting_order_pos", "is_top_of_order", "expected_pa_today",
-        # NOTE: relief_pa_pct removed — it's computed from the completed game
-        # (fraction of PAs against relievers) so it's unavailable at inference
-        # time (always 0.0). It was the #1 feature by importance (6.7%) which
-        # means the model was heavily relying on a signal that vanishes at
-        # prediction time, degrading live accuracy.
-        "p_fb_velo_30", "p_fb_pct_30", "p_offspeed_pct_30", "p_fb_velo_trend",
-        "b_days_rest", "p_days_rest", "p_is_short_rest",
-        # Pulled air ball rate (fly ball + line drive to pull side only)
-        "b_pull_air_rate_14", "b_pull_air_rate_szn",
-        "b_pull_air_hr_rate_14", "b_pull_air_hr_rate_szn",
-        # Batter HR rate vs pitch type groups (14d + season)
-        "b_hr_rate_vs_fb_14",  "b_hr_rate_vs_fb_szn",
-        "b_hr_rate_vs_brk_14", "b_hr_rate_vs_brk_szn",
-        "b_hr_rate_vs_os_14",  "b_hr_rate_vs_os_szn",
-        # Pitcher pitch-type usage (30d)
-        "p_fb_usage_30", "p_brk_usage_30", "p_os_usage_30",
-        # Pitcher HR allowed by pitch type (30d)
-        "p_hr_rate_vs_fb_30", "p_hr_rate_vs_brk_30", "p_hr_rate_vs_os_30",
-        # Matchup interaction terms (batter_hr_vs_X * pitcher_usage_X)
-        "matchup_fb_30", "matchup_brk_30", "matchup_os_30",
-        "matchup_best_30",
-        # Pulled air ball rate × park factor
-        "pull_air_x_park",
-        # Pitcher workload + opener flag
-        "p_pitches_last_start", "p_ip_last_start", "p_is_opener", "p_workload_score",
-        "p_fatigue_index", "p_workload_x_rest",
-        "opener_x_hardhit", "opener_x_barrel",
-        # ISO (Isolated Power)
-        "b_iso_14", "b_iso_szn", "b_iso_career",
-        "b_iso_career_vsL", "b_iso_career_vsR",
-        "iso_x_park", "iso_x_wind",
-        # Career platoon splits
-        "b_hr_rate_career_vsL", "b_hr_rate_career_vsR",
-        "b_hardhit_career_vsL", "b_hardhit_career_vsR",
-        "b_platoon_hr_edge", "platoon_edge_x_iso",
-        "b_hr_rate_blend_vsL", "b_hr_rate_blend_vsR",
-        # Sweet spot rate (LA 8-32°, EV >= 98 mph)
-        "b_sweet_spot_rate_14", "b_sweet_spot_rate_30", "b_sweet_spot_rate_szn",
-        "sweet_spot_x_park", "sweet_spot_x_wind", "sweet_spot_x_poor_command",
-        # Batter 30-day rolling window
-        "b_pa_30", "b_hr_rate_30", "b_barrel_rate_30", "b_ev_mean_30",
-        "b_hardhit_rate_30", "b_k_rate_30", "b_bb_rate_30",
-        "hr_rate_edge_30_30", "hardhit_edge_30_30", "barrel_edge_30_30",
-        # Pitcher command (K% - BB%)
-        "p_command_30", "p_command_szn", "p_kbb_ratio_30",
-        "barrel_x_poor_command", "hr30_x_poor_command",
-        # Pitcher stuff quality (spin, extension, movement)
-        "p_spin_rate_fb_30", "p_extension_30", "p_pfx_z_fb_30",
-        "p_pfx_x_fb_30", "p_stuff_score_30",
-        "barrel_x_weak_stuff", "sweet_spot_x_weak_stuff",
-        # Batter streaks & consistency
-        "b_hr_last_7d", "b_games_since_last_hr", "b_ev_hot_flag",
-        "b_contact_hot_flag", "b_hr_streak", "b_avg_ev_7d",
-        "hot_x_park", "hot_x_iso", "hr7d_x_park",
-        # Lineup context (team HR rate)
-        "t_hr_rate_14", "t_hr_rate_szn", "t_hardhit_rate_14", "t_ev_mean_14",
-        "team_hr_x_batter_barrel", "team_hr_x_sweet_spot",
-        # Ballpark direction factor
-        "park_pull_factor", "pull_x_park_direction",
-        # HP umpire features — disabled 2026-04-26 after smoke runs.
-        # Both raw hp_ump_id (LGBM categorical) and target-encoded
-        # hp_ump_hr_factor underperformed the no-ump baseline on the
-        # 2024-09 → 2025-09 test window (ROC-AUC −0.003, top-1% lift −0.15).
-        # Data is still collected (hp_ump_id column populated on every parquet
-        # row) and the factor lookup / merge code is left intact, so flipping
-        # this back on is one line. Re-evaluate after a longer test window
-        # accumulates 2026 data.
-        # "hp_ump_hr_factor",
-    ]
+    # Copy so the prune/availability filters below never mutate the canonical
+    # module-level list (matters when train_baseline is called more than once
+    # in a process, e.g. from a tuning loop).
+    feature_cols = list(FEATURE_COLS)
 
     available = set(df.columns)
     missing_features = [c for c in feature_cols if c not in available]

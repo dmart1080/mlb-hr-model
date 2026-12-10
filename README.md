@@ -358,4 +358,37 @@ The script automatically:
 
 See `mlb_hr_model_feature_reference.docx` for the full feature inventory and step-by-step instructions for adding new features while keeping all files consistent.
 
-Current model: **184 features · ROC-AUC 0.669 · 3.03x top-1% lift**
+Every new feature must be added in all five places:
+
+1. `src/features/build_features_common.py` — constants and helpers
+2. `src/features/build_features_fast.py` — vectorized compute
+3. `src/features/build_features.py` — main pipeline wiring
+4. `src/features/build_today_features.py` — carry-forward **and** a `_LEAGUE_FILL` default
+5. `src/model/train.py` — the `FEATURE_COLS` list
+
+`FEATURE_COLS` is module-level in `train.py` and is the single source of truth.
+`src/model/tune.py` imports it. It used to keep its own literal copy, which
+drifted 8 features out of sync and silently made Optuna tune hyperparameters
+for a different feature set than the one that trained — so do **not**
+reintroduce a second list.
+
+### Current model
+
+From `models/baseline_metrics.json` (trained 2026-05-04 on data through
+2026-05-03). The **holdout** row is the trustworthy one — 30 days the model
+was never trained or calibrated on:
+
+| Split | Window | n | ROC-AUC | Top-1% lift | Top-5% lift |
+|---|---|---|---|---|---|
+| Holdout (OOS) | 2026-04-04 → 05-03 | 8,229 | **0.6446** | 3.83x | **2.46x** |
+| Test | 2026-03-26 → 04-03 | 2,153 | 0.5725 | 2.21x | 1.44x |
+
+190 features declared in `FEATURE_COLS`; the trained model kept 167 after the
+availability filter and zero-importance pruning.
+
+> **The test-split row is a warning, not a footnote.** It covers the first nine
+> days of the season, where ROC-AUC falls to 0.5725 — close to random ranking.
+> Season-to-date features (`b_hr_rate_szn`, `b_ev_mean_szn`, `b_la_mean_szn`)
+> carry heavy importance and hold almost no signal in late March, so the model
+> should not be trusted for betting until a few weeks of the season have
+> accumulated.

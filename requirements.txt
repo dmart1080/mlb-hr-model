@@ -24,5 +24,13 @@ python-dotenv>=1.0.0
 # Fuzzy name matching (odds lookup)
 rapidfuzz>=3.0.0
 
+# Hyperparameter tuning — only needed for `python -m src.model.train --tune`
+# and src/model/tune.py. Both were previously undeclared, so --tune failed on
+# a fresh install. optuna.integration.lightgbm is deprecated in optuna 4.9+
+# and lives in the separate optuna-integration package, which is why both
+# lines are required.
+optuna>=3.4.0
+optuna-integration[lightgbm]>=4.0.0
+
 # Timezone support (built-in Python 3.9+, but explicit for clarity)
 # zoneinfo — stdlib, no install needed
