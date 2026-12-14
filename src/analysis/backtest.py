@@ -68,7 +68,6 @@ DEFAULT_MIN_EDGE = 0.03
 # Minimum bets required at a threshold before we trust its ROI estimate
 MIN_BETS_FOR_RELIABLE_ROI = 20
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -313,7 +312,76 @@ def build_results(preds: pd.DataFrame, outcomes: pd.DataFrame, kelly_mult: float
 # Analysis
 # ---------------------------------------------------------------------------
 
-def edge_threshold_sweep(results: pd.DataFrame, kelly_mult: float = KELLY_FRACTION) -> pd.DataFrame:
+def ensure_rel_edge(results: pd.DataFrame) -> pd.DataFrame:
+    """
+    Guarantee a `rel_edge` column (edge as a fraction of the market's fair
+    probability), matching how predict.py derives it at bet time.
+
+    None of the backtest entry points computed this, which is why the live
+    MIN_REL_EDGE gate could not be applied to a sweep.
+    """
+    results = results.copy()
+    if "rel_edge" in results.columns and results["rel_edge"].notna().any():
+        return results
+    if "market_fair_prob" not in results.columns:
+        logger.warning(
+            "No market_fair_prob column — cannot derive rel_edge, so the "
+            "MIN_REL_EDGE leg of the live filter will be skipped."
+        )
+        results["rel_edge"] = np.nan
+        return results
+    fair = results["market_fair_prob"].replace(0, np.nan)
+    results["rel_edge"] = results["edge"] / fair
+    return results
+
+
+def apply_live_bet_filters(results: pd.DataFrame) -> pd.DataFrame:
+    """
+    Reduce `results` to the rows predict.py would actually have bet.
+
+    The sweep used to apply only `edge >= threshold`, but live placement
+    (predict.py) requires FIVE conditions. Measuring ROI without the other
+    four describes a strategy that is not the one being run — in particular
+    MAX_BET_EDGE *excludes* the highest-edge bets, which an unfiltered sweep
+    happily includes.
+
+    Thresholds are imported from predict.py rather than restated here, so
+    they cannot drift from production.
+    """
+    from src.model.predict import MIN_BET_PROB, MIN_REL_EDGE, MAX_BET_EDGE
+
+    if results.empty:
+        return results
+
+    results = ensure_rel_edge(results)
+    before = len(results)
+
+    mask = (
+        results["edge"].notna()
+        & (results["edge"] > 0)
+        & (results["edge"] <= MAX_BET_EDGE)
+        & (results["hr_prob"] >= MIN_BET_PROB)
+    )
+    # rel_edge may be unavailable (no market_fair_prob); don't drop everything
+    # when it is, or the sweep silently reports zero bets.
+    if results["rel_edge"].notna().any():
+        mask &= results["rel_edge"] >= MIN_REL_EDGE
+
+    filtered = results[mask].copy()
+    logger.info(
+        "Live bet filter: %d -> %d rows (edge in (0, %.2f], hr_prob >= %.2f, "
+        "rel_edge >= %.2f)",
+        before, len(filtered), MAX_BET_EDGE, MIN_BET_PROB, MIN_REL_EDGE,
+    )
+    return filtered
+
+
+def edge_threshold_sweep(
+    results: pd.DataFrame,
+    kelly_mult: float = KELLY_FRACTION,
+    *,
+    live_filters: bool = True,
+) -> pd.DataFrame:
     """
     For every edge threshold from 0 to 0.10 (step 0.01), compute:
       - n_bets    : bets placed
@@ -321,7 +389,17 @@ def edge_threshold_sweep(results: pd.DataFrame, kelly_mult: float = KELLY_FRACTI
       - roi_1u    : return on investment (flat $1/bet)
       - units_1u  : total units profit
       - roi_kelly : ROI using fractional Kelly stakes
+
+    live_filters=True (default) first reduces `results` to the rows predict.py
+    would actually have bet — see apply_live_bet_filters. Pass False to see the
+    unfiltered picture, which is useful for diagnosis but does NOT describe the
+    strategy that runs in production.
     """
+    if live_filters:
+        results = apply_live_bet_filters(results)
+    if results.empty:
+        logger.warning("No rows left to sweep after filtering.")
+        return pd.DataFrame()
     rows = []
     thresholds = np.arange(0.00, 0.11, 0.01)
 
@@ -385,6 +463,14 @@ def find_recommended_threshold(sweep: pd.DataFrame) -> float:
     subject to having at least MIN_BETS_FOR_RELIABLE_ROI bets.
     Falls back to DEFAULT_MIN_EDGE if no threshold clears the bar.
     """
+    # The sweep comes back empty when the live bet filter removes every row,
+    # which has no "reliable" column to index.
+    if sweep.empty or "reliable" not in sweep.columns:
+        logger.warning(
+            "Sweep is empty (no rows survived filtering). Using default %.2f.",
+            DEFAULT_MIN_EDGE,
+        )
+        return DEFAULT_MIN_EDGE
     reliable = sweep[sweep["reliable"]]
     if reliable.empty:
         logger.warning(
@@ -415,6 +501,7 @@ def print_report(
     rec_threshold: float,
     *,
     show_calibration: bool = True,
+    live_filters: bool = True,
 ) -> None:
     date_min = results["game_date"].min().date()
     date_max = results["game_date"].max().date()
@@ -424,24 +511,34 @@ def print_report(
     print(f"  MLB HR MODEL — BACKTEST REPORT")
     print(f"{'='*65}")
     print(f"  Period  : {date_min}  →  {date_max}  ({n_dates} days)")
-    print(f"  Bets    : {len(results):,}  (all rows with odds lines)")
-    print(f"  Win rate: {results['actual_hr'].mean()*100:.1f}%")
-    print(f"  ROI (flat $1): {_pct(results['pnl_1u'].sum() / len(results))}")
+    print(f"  Universe: {len(results):,} rows with odds lines "
+          f"(NOT the bet set — see RECOMMENDED STRATEGY below)")
+    print(f"  Win rate: {results['actual_hr'].mean()*100:.1f}%  (universe)")
+    print(f"  ROI (flat $1): {_pct(results['pnl_1u'].sum() / len(results))}  (universe)")
 
     # --- Edge sweep ---
-    print(f"\n  {'Min Edge':>8}  {'Bets':>6}  {'Win%':>6}  {'Units':>7}  {'ROI':>7}  {'Note'}")
-    print(f"  {'-'*8}  {'-'*6}  {'-'*6}  {'-'*7}  {'-'*7}  {'-'*4}")
-    for _, row in sweep.iterrows():
-        flag = "  ◀ recommended" if row["min_edge"] == rec_threshold else ""
-        flag = flag or ("" if row["reliable"] else "  (low n)")
-        print(
-            f"  {_pp(row['min_edge']):>8}  {int(row['n_bets']):>6}  "
-            f"{row['win_rate']*100:>5.1f}%  {row['units_1u']:>+7.2f}u  "
-            f"{_pct(row['roi_1u']):>7}{flag}"
-        )
+    if sweep.empty:
+        print("\n  No bets survived the production filter — nothing to sweep.")
+        print("  Re-run with --no-live-filters to see the unfiltered rows "
+              "(diagnostic only).")
+    else:
+        print(f"\n  {'Min Edge':>8}  {'Bets':>6}  {'Win%':>6}  {'Units':>7}  {'ROI':>7}  {'Note'}")
+        print(f"  {'-'*8}  {'-'*6}  {'-'*6}  {'-'*7}  {'-'*7}  {'-'*4}")
+        for _, row in sweep.iterrows():
+            flag = "  ◀ recommended" if row["min_edge"] == rec_threshold else ""
+            flag = flag or ("" if row["reliable"] else "  (low n)")
+            print(
+                f"  {_pp(row['min_edge']):>8}  {int(row['n_bets']):>6}  "
+                f"{row['win_rate']*100:>5.1f}%  {row['units_1u']:>+7.2f}u  "
+                f"{_pct(row['roi_1u']):>7}{flag}"
+            )
 
     # --- Recommended strategy summary ---
-    rec_bets = results[results["edge"] >= rec_threshold]
+    # The recommended-strategy block must describe the SAME bet set the sweep
+    # measured. Applying only the edge threshold here would report P&L on bets
+    # production refuses (e.g. anything above MAX_BET_EDGE).
+    _eligible = apply_live_bet_filters(results) if live_filters else results
+    rec_bets = _eligible[_eligible["edge"] >= rec_threshold]
     print(f"\n{'='*65}")
     print(f"  RECOMMENDED STRATEGY  (edge ≥ {_pp(rec_threshold)})")
     print(f"{'='*65}")
@@ -513,6 +610,11 @@ def main() -> None:
                         help="Show calibration table only, skip betting analysis")
     parser.add_argument("--kelly-fraction", type=float, default=KELLY_FRACTION,
                         help=f"Fractional Kelly multiplier (default {KELLY_FRACTION})")
+    parser.add_argument("--no-live-filters", action="store_true",
+                        help="Sweep every row with edge >= threshold, instead of only "
+                             "rows predict.py would actually bet (rel_edge >= 0.30, "
+                             "edge <= 0.10, hr_prob >= 0.10). Useful for diagnosis; "
+                             "the resulting ROI does NOT describe production.")
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
 
@@ -576,7 +678,15 @@ def main() -> None:
         return
 
     # --- Analysis ---
-    sweep = edge_threshold_sweep(results, kelly_mult=kelly_mult)
+    live_filters = not args.no_live_filters
+    if live_filters:
+        print("  Bet selection: production filter "
+              "(rel_edge >= 0.30, edge <= 0.10, hr_prob >= 0.10)")
+    else:
+        print("  Bet selection: UNFILTERED (--no-live-filters) — "
+              "ROI below does NOT describe production")
+    sweep = edge_threshold_sweep(results, kelly_mult=kelly_mult,
+                                 live_filters=live_filters)
     cal   = calibration_table(results)
     rec_threshold = args.min_edge if args.min_edge is not None else find_recommended_threshold(sweep)
 
@@ -584,6 +694,7 @@ def main() -> None:
     print_report(
         results, sweep, cal, rec_threshold,
         show_calibration=not args.calibration_only,
+        live_filters=live_filters,
     )
 
     # --- Optional CSV export ---

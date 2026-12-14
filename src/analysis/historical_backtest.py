@@ -298,12 +298,36 @@ def main() -> None:
     parser.add_argument("--kelly-mult", type=float, default=KELLY_FRACTION,
                         help=f"Fractional Kelly multiplier (default {KELLY_FRACTION})")
     parser.add_argument("--prob-cap", type=float, default=None,
-                        help="Hard ceiling on hr_prob (mirrors predict.py MAX_PRED_PROB). "
-                             "Default None = no cap (raw model output). "
-                             "Use 0.20 to reproduce current production.")
+                        help="Hard ceiling on hr_prob. Defaults to predict.py's "
+                             "MAX_PRED_PROB so the backtest mirrors production; "
+                             "pass a value to override, or --no-prob-cap for raw "
+                             "model output.")
+    parser.add_argument("--no-prob-cap", action="store_true",
+                        help="Disable the hr_prob ceiling entirely (raw model "
+                             "output). Does NOT mirror production.")
+    parser.add_argument("--no-live-filters", action="store_true",
+                        help="Sweep every row with edge >= threshold instead of only "
+                             "rows predict.py would actually bet (rel_edge >= 0.30, "
+                             "edge <= 0.10, hr_prob >= 0.10). Useful for diagnosis; "
+                             "the resulting ROI does NOT describe production.")
     args = parser.parse_args()
 
     configure_logging()
+
+    # Resolve the hr_prob ceiling from predict.py rather than restating it, so
+    # this can never again drift from production (the old help text still said
+    # "use 0.20" long after MAX_PRED_PROB was raised to 0.35).
+    from src.model.predict import MAX_PRED_PROB
+    if args.no_prob_cap:
+        prob_cap = None
+        logger.info("hr_prob ceiling DISABLED (--no-prob-cap) — not production behaviour.")
+    elif args.prob_cap is not None:
+        prob_cap = args.prob_cap
+        logger.info("hr_prob ceiling overridden to %.3f (production is %.3f).",
+                    prob_cap, MAX_PRED_PROB)
+    else:
+        prob_cap = MAX_PRED_PROB
+        logger.info("hr_prob ceiling %.3f (mirrors predict.py MAX_PRED_PROB).", prob_cap)
 
     if args.start is None or args.end is None:
         h_start, h_end = default_holdout_window()
@@ -319,7 +343,7 @@ def main() -> None:
              for i in range((ed - sd).days + 1)]
 
     # 1. Score model on the window
-    scored = score_window(start, end, prob_cap=args.prob_cap)
+    scored = score_window(start, end, prob_cap=prob_cap)
 
     # 2. Pull historical odds
     odds_by_date = collect_historical_odds(
@@ -341,10 +365,19 @@ def main() -> None:
         return
 
     # 4. Analyze using backtest.py helpers (drop-in)
-    sweep = edge_threshold_sweep(results, kelly_mult=args.kelly_mult)
+    live_filters = not args.no_live_filters
+    if live_filters:
+        print("  Bet selection: production filter "
+              "(rel_edge >= 0.30, edge <= 0.10, hr_prob >= 0.10)")
+    else:
+        print("  Bet selection: UNFILTERED (--no-live-filters) — "
+              "ROI below does NOT describe production")
+    sweep = edge_threshold_sweep(results, kelly_mult=args.kelly_mult,
+                                 live_filters=live_filters)
     cal   = calibration_table(results)
     rec   = find_recommended_threshold(sweep)
-    print_report(results, sweep, cal, rec, show_calibration=True)
+    print_report(results, sweep, cal, rec, show_calibration=True,
+                 live_filters=live_filters)
 
     if args.save_results:
         out = RESULTS_DIR / f"historical_results_{start}_to_{end}.csv"
